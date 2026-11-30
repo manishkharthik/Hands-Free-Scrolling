@@ -39,6 +39,11 @@ from pose import (
 )
 
 POSE_MODEL = ROOT / "models" / "pose_classifier.joblib"
+MODEL_NAMES = ("linear-svm", "rbf-svm", "random-forest", "extra-trees",
+               "knn", "gradient-boosting", "mlp")
+MODEL_COLORS = {"linear-svm": "#2563eb", "rbf-svm": "#7c3aed",
+                "random-forest": "#059669", "extra-trees": "#d97706",
+                "knn": "#0891b2", "gradient-boosting": "#db2777", "mlp": "#4f46e5"}
 
 # Scroll feel. Positions are in image-height units (0..1).
 DEAD_ZONE = 0.008  # fingertip must move this far from where it last scrolled; hides jitter
@@ -53,32 +58,70 @@ HOLD_FRAMES = {"scroll": 3, "shaka": 6, "idle": 2}
 INDEX_TIP = 8
 # Pause/resume from any app. Mac: Option is <alt>; needs Input Monitoring permission.
 PAUSE_HOTKEY = "<ctrl>+<alt>+p"
+MODEL_HOTKEY = "<ctrl>+<alt>+m"
+QUIT_HOTKEY = "<ctrl>+<alt>+q"
 
 
-def load_pose_classifier():
+def load_pose_classifier(model_name="linear-svm"):
     """(model, min_margin) from train_pose.py."""
-    if not POSE_MODEL.exists():
+    path = POSE_MODEL if model_name == "linear-svm" else ROOT / "models" / f"pose_classifier_{model_name}.joblib"
+    if not path.exists():
         raise FileNotFoundError(
-            f"Missing {POSE_MODEL}. Run: python train_pose.py"
+            f"Missing model file {path}. Run: python train_pose.py --model {model_name}"
         )
-    blob = joblib.load(POSE_MODEL)
+    blob = joblib.load(path)
     return blob["model"], float(blob.get("min_margin", 0.0))
+
+
+def choose_model_ui():
+    """Show a compact colored model picker before starting the webcam."""
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.title("Hands-Free Scrolling | Model")
+    root.configure(bg="#111827")
+    root.resizable(False, False)
+    tk.Label(root, text="Choose live gesture model", font=("Segoe UI", 17, "bold"),
+             fg="white", bg="#111827", padx=22, pady=16).pack()
+    choice = {"name": None}
+
+    def select(name):
+        choice["name"] = name
+        root.destroy()
+
+    for name in MODEL_NAMES:
+        tk.Button(root, text=name.replace("-", " ").title(), command=lambda n=name: select(n),
+                  font=("Segoe UI", 11, "bold"), fg="white", bg=MODEL_COLORS[name],
+                  activebackground=MODEL_COLORS[name], activeforeground="white",
+                  relief="flat", padx=14, pady=8, width=24, cursor="hand2").pack(padx=22, pady=5)
+    root.protocol("WM_DELETE_WINDOW", root.destroy)
+    root.mainloop()
+    return choice["name"] or "linear-svm"
 
 
 def classify(clf, feats: np.ndarray, min_margin: float = 0.0) -> str:
     """Predicted label, or idle when no class wins by more than min_margin."""
-    return str(labels_from_scores(clf.decision_function(feats), clf.classes_, min_margin)[0])
+    scores = clf.predict_proba(feats) if hasattr(clf, "predict_proba") else clf.decision_function(feats)
+    return str(labels_from_scores(scores, clf.classes_, min_margin)[0])
 
 
 class Toggle:
-    """Pause flag flipped by the global hotkey (listener thread) or the preview window key."""
+    """Runtime controls shared with the global hotkey listener."""
 
     def __init__(self):
         self.paused = False
+        self.switch_requested = False
+        self.quit_requested = False
 
     def flip(self) -> None:
         self.paused = not self.paused
         print("PAUSED" if self.paused else "ACTIVE")
+
+    def request_switch(self) -> None:
+        self.switch_requested = True
+
+    def request_quit(self) -> None:
+        self.quit_requested = True
 
 
 class Debouncer:
@@ -165,8 +208,10 @@ def send_alt_tab(keyboard: KeyboardController) -> None:
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Hands-free scrolling and window switching.")
     ap.add_argument("--hand", choices=["right", "left"], default="right", help="hand that makes the gestures")
+    ap.add_argument("--model", choices=MODEL_NAMES, default="linear-svm", help="trained pose classifier")
+    ap.add_argument("--choose-model", action="store_true", help="pick the model in a colored UI")
     ap.add_argument("--invert", action="store_true", help="flip scroll direction")
-    ap.add_argument("--no-preview", action="store_true", help="no camera window; pause with the hotkey, quit with Ctrl+C")
+    ap.add_argument("--no-preview", action="store_true", help="no camera window; use global hotkeys to pause, switch models, or quit")
     return ap.parse_args(argv)
 
 
@@ -174,8 +219,8 @@ def put_text(frame, text: str, y: int, scale: float, color, thickness: int) -> N
     cv2.putText(frame, text, (12, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv2.LINE_AA)
 
 
-def main() -> None:
-    args = parse_args()
+def run_session(args, model_name: str) -> bool:
+    """Run one selected model. Return True when the user requests model selection."""
     side = args.hand.capitalize()
     if not mac_accessibility_ok():
         print(
@@ -183,7 +228,7 @@ def main() -> None:
             "  System Settings > Privacy & Security > Accessibility: enable your terminal/Python, then restart it."
         )
 
-    clf, min_margin = load_pose_classifier()
+    clf, min_margin = load_pose_classifier(model_name)
     landmarker = make_landmarker(num_hands=2)
     mouse = MouseController()
     keyboard = KeyboardController()
@@ -199,14 +244,26 @@ def main() -> None:
     last_switch_t = 0.0
     clock = FrameClock()
     toggle = Toggle()
-    hotkeys = GlobalHotKeys({PAUSE_HOTKEY: toggle.flip})
+    hotkeys = GlobalHotKeys({
+        PAUSE_HOTKEY: toggle.flip,
+        MODEL_HOTKEY: toggle.request_switch,
+        QUIT_HOTKEY: toggle.request_quit,
+    })
     hotkeys.start()
 
-    quit_hint = "Ctrl+C" if args.no_preview else "q or Ctrl+C"
-    print(f"Runtime started ({args.hand} hand). Focus a scrollable window. {PAUSE_HOTKEY}=pause, {quit_hint}=quit")
+    print(
+        f"Runtime started ({args.hand} hand, {model_name}). "
+        f"{PAUSE_HOTKEY}=pause, {MODEL_HOTKEY}=choose model, {QUIT_HOTKEY}=quit"
+    )
 
+    switch_requested = False
     try:
         while True:
+            if toggle.quit_requested:
+                break
+            if toggle.switch_requested:
+                switch_requested = True
+                break
             ok, frame = cap.read()
             if not ok:
                 print("Webcam stopped sending frames.")
@@ -216,6 +273,12 @@ def main() -> None:
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             result = landmarker.detect_for_video(mp_image, clock.now_ms())
+
+            if toggle.quit_requested:
+                break
+            if toggle.switch_requested:
+                switch_requested = True
+                break
 
             hand = hands_by_side(result).get(side)
             pts = landmarks_to_dicts(hand) if hand is not None else None
@@ -254,7 +317,7 @@ def main() -> None:
                 put_text(frame, f"state: {state} (raw: {raw})", 28, 0.8, (0, 255, 0), 2)
             put_text(
                 frame,
-                f"{args.hand} hand | scroll: index / index+middle | switch: shaka | {PAUSE_HOTKEY} or p pause | q quit",
+                f"{args.hand} hand | {model_name} | p pause | m models | q quit | Ctrl+Alt+M models | Ctrl+Alt+Q quit",
                 56,
                 0.5,
                 (220, 220, 220),
@@ -266,6 +329,9 @@ def main() -> None:
                 break
             if key == ord("p"):
                 toggle.flip()
+            if key == ord("m"):
+                switch_requested = True
+                break
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
@@ -273,6 +339,16 @@ def main() -> None:
         landmarker.close()
         cap.release()
         cv2.destroyAllWindows()
+    return switch_requested
+
+
+def main() -> None:
+    args = parse_args()
+    model_name = choose_model_ui() if args.choose_model else args.model
+    while True:
+        if not run_session(args, model_name):
+            break
+        model_name = choose_model_ui()
 
 
 if __name__ == "__main__":

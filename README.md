@@ -93,7 +93,21 @@ What to capture (press `s` once per still, change the pose a little between pres
 python train_pose.py
 ```
 
-Reads still JSONs under `data/landmarks/{scroll,shaka,idle}/`, trains a Linear SVM, and writes `models/pose_classifier.joblib`.
+Reads still JSONs under `data/landmarks/{scroll,shaka,idle}/`. A colored picker lets you choose among Linear SVM, RBF SVM, Random Forest, Extra Trees, k-nearest neighbors, Gradient Boosting, and a small MLP neural network. Each uses the same landmark features and grouped cross-validation; the selected model is saved under `models/`.
+
+To compare and train every model without the picker:
+
+```bash
+python train_pose.py --model all --no-ui
+```
+
+To train one model directly:
+
+```bash
+python train_pose.py --model knn --no-ui
+```
+
+The live demo defaults to Linear SVM. Choose a saved model with `python runtime.py --model knn`, or show the model picker with `python runtime.py --choose-model`. Train the other models before selecting them.
 
 Cross-validation is grouped: stills captured within 30 s of each other are near-duplicates, so they stay in the same fold. Each new still records a `captured_at` time for this; older stills fall back to the file's modified time, which resets on a fresh git checkout, so grouped CV numbers can shift slightly for teammates. This gives an honest accuracy, lower than a random split. The script then picks `min_margin`, the SVM score a gesture must beat before the runtime acts. It raises the margin until idle stills stop triggering actions, giving up at most 5 points of scroll/shaka recall. Watch the "idle stills that would trigger an action" line: each one is a false scroll or Alt+Tab. To lower it, capture more idle near-misses across several sessions.
 
@@ -109,7 +123,7 @@ python test_runtime.py
 python runtime.py
 ```
 
-Focus a scrollable window, then use the gestures. Press `Ctrl+Alt+P` (Mac: Ctrl+Option+P) from any app, or `p` in the preview window, to pause or resume. While paused nothing is sent, and after resuming a pose must be held again before it acts. Press `q` in the preview window or `Ctrl+C` in the terminal to quit. The preview draws the tracked hand skeleton.
+Focus a scrollable window, then use the gestures. Press `Ctrl+Alt+P` from any app, or `p` in the preview window, to pause or resume. While paused nothing is sent, and after resuming a pose must be held again before it acts. Press `Ctrl+Alt+M` from any app, or `m` in the preview window, to stop the current model and return to the model picker. Press `Ctrl+Alt+Q` from any app, or `q` in the preview, to quit. These global hotkeys also work with `--no-preview`. The preview draws the tracked hand skeleton.
 
 Options:
 
